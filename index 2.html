@@ -1,0 +1,970 @@
+<!DOCTYPE html>
+<html lang="pt-BR">
+<head>
+  <meta charset="UTF-8" />
+  <meta name="viewport" content="width=device-width, initial-scale=1.0, maximum-scale=1.0, user-scalable=no" />
+  <title>FinFlow</title>
+  <script src="https://cdnjs.cloudflare.com/ajax/libs/react/18.2.0/umd/react.production.min.js"></script>
+  <script src="https://cdnjs.cloudflare.com/ajax/libs/react-dom/18.2.0/umd/react-dom.production.min.js"></script>
+  <script src="https://cdnjs.cloudflare.com/ajax/libs/babel-standalone/7.23.2/babel.min.js"></script>
+  <style>
+    * { margin: 0; padding: 0; box-sizing: border-box; }
+    body { background: #F8F8F8; font-family: -apple-system, BlinkMacSystemFont, "Segoe UI", sans-serif; }
+    input[type=number]::-webkit-inner-spin-button,
+    input[type=number]::-webkit-outer-spin-button { -webkit-appearance: none; }
+    select { -webkit-appearance: none; }
+    ::-webkit-scrollbar { display: none; }
+  </style>
+</head>
+<body>
+  <div id="root"></div>
+  <script type="text/babel">
+    const { useState, useEffect } = React;
+
+
+// ─── HELPERS ─────────────────────────────────────────────────────────────────
+const fmt = (v) =>
+  new Intl.NumberFormat("pt-BR", { style: "currency", currency: "BRL" }).format(v || 0);
+const todayStr = () => {
+  const now = new Date();
+  const y = now.getFullYear();
+  const m = String(now.getMonth() + 1).padStart(2, "0");
+  const d = String(now.getDate()).padStart(2, "0");
+  return `${y}-${m}-${d}`;
+};
+// diff em dias: negativo = vencida, 0 = hoje, positivo = ainda falta
+const diffDays = (dateStr) => {
+  const today = todayStr();
+  const [ty, tm, td] = today.split("-").map(Number);
+  const [dy, dm, dd] = dateStr.split("-").map(Number);
+  const t = new Date(ty, tm - 1, td);
+  const v = new Date(dy, dm - 1, dd);
+  return Math.round((v - t) / 86400000);
+};
+const isFuture = (d) => d > todayStr();
+const addMonths = (dateStr, n) => {
+  const d = new Date(dateStr + "T12:00:00");
+  d.setMonth(d.getMonth() + n);
+  return d.toISOString().slice(0, 10);
+};
+const fmtDate = (d) => {
+  if (!d) return "";
+  const [y, m, day] = d.split("-");
+  return `${day}/${m}/${y}`;
+};
+const clamp = (v, min, max) => Math.min(max, Math.max(min, v));
+
+const healthColor = (score) => {
+  if (score >= 70) return { bg: "#F0FDF4", text: "#16A34A", dot: "#22C55E", label: "Saudável" };
+  if (score >= 40) return { bg: "#FEFCE8", text: "#CA8A04", dot: "#EAB308", label: "Atenção" };
+  return { bg: "#FEF2F2", text: "#DC2626", dot: "#EF4444", label: "Risco" };
+};
+
+const DIST_PADRAO = { despesas: 0.6, dizimo: 0.1, emergencia: 0.1, empresa: 0.1, lazer: 0.1 };
+const INCOME_CATS = ["Agência", "Freela", "Fixo", "Fotografia Freela"];
+const EXPENSE_CATS = ["Fatura", "Mercado", "Farmácia", "Água", "Luz", "Internet", "Telefone", "Assinaturas", "Comida das aves", "Empresa", "Outros"];
+const TABS = ["Dashboard", "Receitas", "Despesas", "Reservas", "Contas"];
+
+// ─── STORAGE ─────────────────────────────────────────────────────────────────
+const load = (key, def) => { try { const v = localStorage.getItem(key); return v ? JSON.parse(v) : def; } catch { return def; } };
+const save = (key, val) => { try { localStorage.setItem(key, JSON.stringify(val)); } catch {} };
+
+const initState = () => ({
+  incomes: load("ff2_incomes", []),
+  // expense: { id, valor, cat, data, obs, status:"pago"|"a_pagar"|"deve_pagar", dataVenc?, dataEmissao?, empresaVal? }
+  expenses: load("ff2_expenses", []),
+  buckets: load("ff2_buckets", { despesas: 0, dizimo: 0, emergencia: 0, empresa: 0, lazer: 0 }),
+  emergenciaMeta: load("ff2_emeta", 10000),
+  empresaMeta: load("ff2_empmeta", 5000),
+  fixedBills: load("ff2_fixed", []),
+  reserveEmergencia: load("ff2_resv_em", 0),
+  reserveEmpresa: load("ff2_resv_emp", 0),
+});
+
+const calcDist = (entry) => {
+  if (entry.cat === "Fotografia Freela") {
+    const half = entry.valor * 0.5;
+    const dest = entry.destLivre || "despesas";
+    const base = { despesas: 0, dizimo: 0, emergencia: 0, empresa: half, lazer: 0 };
+    base[dest] = (base[dest] || 0) + half;
+    return base;
+  }
+  const dist = {};
+  Object.entries(DIST_PADRAO).forEach(([k, r]) => { dist[k] = r * entry.valor; });
+  return dist;
+};
+
+function FinFlow() {
+  const [s, setS] = useState(initState);
+  const [tab, setTab] = useState("Dashboard");
+  const [modal, setModal] = useState(null); // "income"|"expense"|"fatura"|"bill"|"edit_income"|"edit_expense"|"move_lazer"
+  const [form, setForm] = useState({});
+  const [editId, setEditId] = useState(null);
+  const [alerts, setAlerts] = useState([]);
+
+  // persist
+  useEffect(() => {
+    save("ff2_incomes", s.incomes);
+    save("ff2_expenses", s.expenses);
+    save("ff2_buckets", s.buckets);
+    save("ff2_emeta", s.emergenciaMeta);
+    save("ff2_empmeta", s.empresaMeta);
+    save("ff2_fixed", s.fixedBills);
+    save("ff2_resv_em", s.reserveEmergencia);
+    save("ff2_resv_emp", s.reserveEmpresa);
+  }, [s]);
+
+  // promote dates on load
+  useEffect(() => {
+    const today = todayStr();
+    setS(p => {
+      let bDelta = { despesas: 0, dizimo: 0, emergencia: 0, empresa: 0, lazer: 0 };
+      const newIncomes = p.incomes.map(i => {
+        if (i.status === "a_receber" && i.data <= today) {
+          const dist = calcDist(i);
+          Object.keys(bDelta).forEach(k => { bDelta[k] += dist[k] || 0; });
+          return { ...i, status: "recebido" };
+        }
+        return i;
+      });
+      const newExpenses = p.expenses.map(e => {
+        if (e.status === "a_pagar" && e.data <= today) return { ...e, status: "deve_pagar" };
+        return e;
+      });
+      const anyIncome = newIncomes.some((i, idx) => i.status !== p.incomes[idx]?.status);
+      const anyExpense = newExpenses.some((e, idx) => e.status !== p.expenses[idx]?.status);
+      if (!anyIncome && !anyExpense) return p;
+      return {
+        ...p,
+        incomes: newIncomes,
+        expenses: newExpenses,
+        buckets: anyIncome ? {
+          despesas: p.buckets.despesas + bDelta.despesas,
+          dizimo: p.buckets.dizimo + bDelta.dizimo,
+          emergencia: p.buckets.emergencia + bDelta.emergencia,
+          empresa: p.buckets.empresa + bDelta.empresa,
+          lazer: p.buckets.lazer + bDelta.lazer,
+        } : p.buckets,
+      };
+    });
+  }, []);
+
+  // alerts
+  useEffect(() => {
+    const today = todayStr();
+    const a = [];
+    const confirmed = s.incomes.filter(i => i.status === "recebido");
+    const aReceber = s.incomes.filter(i => i.status === "a_receber");
+    const aPagar = s.expenses.filter(e => e.status === "a_pagar");
+    const devePagar = s.expenses.filter(e => e.status === "deve_pagar");
+
+    // Faturas reais (só pagas, não futuras)
+    const faturasConfirmadas = s.expenses.filter(e => e.cat === "Fatura" && e.status !== "a_pagar");
+    const totalFaturaReal = faturasConfirmadas.reduce((a, b) => a + b.valor, 0);
+
+    if (aReceber.length > 0)
+      a.push({ type: "blue", msg: `${aReceber.length} entrada(s) a receber — ${fmt(aReceber.reduce((x, b) => x + b.valor, 0))} previstos.` });
+    if (devePagar.length > 0)
+      a.push({ type: "red", msg: `⚠️ ${devePagar.length} despesa(s) vencidas aguardando pagamento!` });
+    if (aPagar.length > 0)
+      a.push({ type: "yellow", msg: `${aPagar.length} despesa(s) agendada(s) para o futuro — ${fmt(aPagar.reduce((x, b) => x + b.valor, 0))}.` });
+    if (s.buckets.despesas < 0)
+      a.push({ type: "red", msg: `Saldo de despesas negativo. Faltam ${fmt(Math.abs(s.buckets.despesas))}.` });
+
+    // % fatura: quanto do bucket de despesas cobre a fatura
+    if (totalFaturaReal > 0) {
+      // O bucket.despesas começa com 60% de tudo recebido e vai sendo descontado pelas despesas.
+      // Para saber quanto foi "alocado" para fatura: totalRecebido * 0.6 - outras_despesas
+      const totalRecebido = confirmed.reduce((x, b) => x + b.valor, 0);
+      const alocadoDespesas = totalRecebido * 0.6;
+      const outrasDespesas = s.expenses.filter(e => e.cat !== "Fatura" && e.status !== "a_pagar").reduce((x, b) => x + b.valor, 0);
+      const disponivelParaFatura = alocadoDespesas - outrasDespesas;
+      const coberturaPct = totalFaturaReal > 0 ? clamp(Math.round((disponivelParaFatura / totalFaturaReal) * 100), 0, 100) : 0;
+      if (coberturaPct >= 100)
+        a.push({ type: "green", msg: "Fatura totalmente coberta! ✓" });
+      else
+        a.push({ type: "yellow", msg: `Fatura coberta em ${coberturaPct}% com o que foi recebido. Faltam ${fmt(Math.max(0, totalFaturaReal - disponivelParaFatura))}.` });
+    }
+
+    if (s.buckets.lazer > 0)
+      a.push({ type: "blue", msg: `Até ${fmt(s.buckets.lazer)} disponíveis em lazer.` });
+
+    // despesas com dataVenc passada
+    s.expenses.filter(e => e.dataVenc && e.status === "pago").forEach(e => {
+      const diff = diffDays(e.dataVenc);
+      const label = `${e.cat}${e.obs ? " · " + e.obs : ""}`;
+      if (diff < 0)
+        a.push({ type: "red", msg: `🔴 "${label}" venceu em ${fmtDate(e.dataVenc)} (${Math.abs(diff)} dia(s) atrás).` });
+      else if (diff === 0)
+        a.push({ type: "red", msg: `🔴 "${label}" vence hoje! — ${fmt(e.valor)}` });
+      else if (diff <= 3)
+        a.push({ type: "yellow", msg: `⚠️ "${label}" vence em ${diff} dia(s) — ${fmt(e.valor)}` });
+    });
+
+    // contas fixas vencidas
+    s.fixedBills.forEach(b => {
+      if (!b.pago && b.dataVenc) {
+        const diff = diffDays(b.dataVenc);
+        if (diff < 0) a.push({ type: "red", msg: `🔴 Conta "${b.nome}" venceu há ${Math.abs(diff)} dia(s)!` });
+        else if (diff === 0) a.push({ type: "red", msg: `🔴 Conta "${b.nome}" vence hoje — ${fmt(b.valor)}` });
+        else if (diff <= 3) a.push({ type: "yellow", msg: `⚠️ Conta "${b.nome}" vence em ${diff} dia(s) — ${fmt(b.valor)}` });
+      }
+    });
+
+    const pendingBills = s.fixedBills.filter(b => !b.pago);
+    if (pendingBills.length > 0)
+      a.push({ type: "yellow", msg: `${pendingBills.length} conta(s) fixa(s) pendente(s).` });
+
+    setAlerts(a);
+  }, [s]);
+
+  // ── Computed ──────────────────────────────────────────────────────────────
+  const confirmedIncomes = s.incomes.filter(i => i.status === "recebido");
+  const totalIncome = confirmedIncomes.reduce((a, b) => a + b.valor, 0);
+  const confirmedExpenses = s.expenses.filter(e => e.status !== "a_pagar");
+  const totalExpenses = confirmedExpenses.reduce((a, b) => a + b.valor, 0);
+
+  // Fatura: só despesas confirmadas (pagas ou deve_pagar), cat Fatura
+  const faturasAtivas = s.expenses.filter(e => e.cat === "Fatura" && e.status !== "a_pagar");
+  const totalFatura = faturasAtivas.reduce((a, b) => a + b.valor, 0);
+  // Nota empresa na fatura (só para exibição)
+  const faturaEmpresaNota = faturasAtivas.reduce((a, b) => a + (b.empresaVal || 0), 0);
+
+  // % cobertura da fatura: quanto do dinheiro recebido alocado a despesas cobre a fatura
+  const alocadoDespesas = totalIncome * 0.6;
+  const outrasDespesas = confirmedExpenses.filter(e => e.cat !== "Fatura").reduce((a, b) => a + b.valor, 0);
+  const disponivelParaFatura = alocadoDespesas - outrasDespesas;
+  const faturaPct = totalFatura > 0 ? clamp(Math.round((disponivelParaFatura / totalFatura) * 100), 0, 100) : 0;
+
+  const emMeta = s.emergenciaMeta || 10000;
+  const emAcum = s.reserveEmergencia + s.buckets.emergencia;
+  const empAcum = s.reserveEmpresa + s.buckets.empresa;
+
+  const healthScore = (() => {
+    let score = 100;
+    if (s.buckets.despesas < 0) score -= 40;
+    if (totalFatura > 0 && faturaPct < 80) score -= 20;
+    if (s.buckets.empresa < 0) score -= 20;
+    score -= s.fixedBills.filter(b => !b.pago).length * 5;
+    return Math.max(0, score);
+  })();
+  const health = healthColor(healthScore);
+
+  // ── Actions ───────────────────────────────────────────────────────────────
+  const addIncome = () => {
+    const valor = parseFloat(form.valor);
+    if (!valor || valor <= 0) return;
+    const data = form.data || todayStr();
+    const status = isFuture(data) ? "a_receber" : "recebido";
+    const base = { id: Date.now(), valor, cat: form.cat || "Agência", data, obs: form.obs || "", status, destLivre: form.destLivre || "despesas", recorrente: form.recorrente || false };
+    const entries = [base];
+    if (form.recorrente) {
+      for (let i = 1; i <= 3; i++)
+        entries.push({ ...base, id: Date.now() + i, data: addMonths(data, i), status: "a_receber", recorrente: false });
+    }
+    let bDelta = { despesas: 0, dizimo: 0, emergencia: 0, empresa: 0, lazer: 0 };
+    if (status === "recebido") { const dist = calcDist(base); Object.keys(bDelta).forEach(k => { bDelta[k] += dist[k] || 0; }); }
+    setS(p => ({ ...p, incomes: [...p.incomes, ...entries], buckets: { despesas: p.buckets.despesas + bDelta.despesas, dizimo: p.buckets.dizimo + bDelta.dizimo, emergencia: p.buckets.emergencia + bDelta.emergencia, empresa: p.buckets.empresa + bDelta.empresa, lazer: p.buckets.lazer + bDelta.lazer } }));
+    setModal(null); setForm({});
+  };
+
+  const removeIncome = (id) => {
+    const entry = s.incomes.find(i => i.id === id);
+    if (!entry) return;
+    let bDelta = { despesas: 0, dizimo: 0, emergencia: 0, empresa: 0, lazer: 0 };
+    if (entry.status === "recebido") { const dist = calcDist(entry); Object.keys(bDelta).forEach(k => { bDelta[k] = -(dist[k] || 0); }); }
+    setS(p => ({ ...p, incomes: p.incomes.filter(i => i.id !== id), buckets: { despesas: p.buckets.despesas + bDelta.despesas, dizimo: p.buckets.dizimo + bDelta.dizimo, emergencia: p.buckets.emergencia + bDelta.emergencia, empresa: p.buckets.empresa + bDelta.empresa, lazer: p.buckets.lazer + bDelta.lazer } }));
+  };
+
+  const saveEditIncome = () => {
+    const valor = parseFloat(form.valor);
+    if (!valor || valor <= 0) return;
+    const old = s.incomes.find(i => i.id === editId);
+    if (!old) return;
+    // reverse old dist
+    let bDelta = { despesas: 0, dizimo: 0, emergencia: 0, empresa: 0, lazer: 0 };
+    if (old.status === "recebido") { const dist = calcDist(old); Object.keys(bDelta).forEach(k => { bDelta[k] -= dist[k] || 0; }); }
+    const newEntry = { ...old, valor, cat: form.cat || old.cat, data: form.data || old.data, obs: form.obs ?? old.obs, destLivre: form.destLivre || old.destLivre };
+    const newStatus = isFuture(newEntry.data) ? "a_receber" : "recebido";
+    newEntry.status = newStatus;
+    if (newStatus === "recebido") { const dist = calcDist(newEntry); Object.keys(bDelta).forEach(k => { bDelta[k] += dist[k] || 0; }); }
+    setS(p => ({ ...p, incomes: p.incomes.map(i => i.id === editId ? newEntry : i), buckets: { despesas: p.buckets.despesas + bDelta.despesas, dizimo: p.buckets.dizimo + bDelta.dizimo, emergencia: p.buckets.emergencia + bDelta.emergencia, empresa: p.buckets.empresa + bDelta.empresa, lazer: p.buckets.lazer + bDelta.lazer } }));
+    setModal(null); setForm({}); setEditId(null);
+  };
+
+  const addExpense = () => {
+    const valor = parseFloat(form.valor);
+    if (!valor || valor <= 0) return;
+    const cat = form.cat || "Outros";
+    const data = form.data || todayStr();
+    const status = isFuture(data) ? "a_pagar" : "pago";
+    const entry = { id: Date.now(), valor, cat, data, obs: form.obs || "", status, dataVenc: form.dataVenc || null, dataEmissao: form.dataEmissao || null };
+    let bDelta = { despesas: 0, empresa: 0 };
+    if (status !== "a_pagar") { const bucket = cat === "Empresa" ? "empresa" : "despesas"; bDelta[bucket] = -valor; }
+    setS(p => ({ ...p, expenses: [...p.expenses, entry], buckets: { ...p.buckets, despesas: p.buckets.despesas + bDelta.despesas, empresa: p.buckets.empresa + bDelta.empresa } }));
+    setModal(null); setForm({});
+  };
+
+  const saveEditExpense = () => {
+    const valor = parseFloat(form.valor);
+    if (!valor || valor <= 0) return;
+    const old = s.expenses.find(e => e.id === editId);
+    if (!old) return;
+    let bDelta = { despesas: 0, empresa: 0, lazer: 0 };
+    if (old.status !== "a_pagar") {
+      const ob = old.obs === "Fatura (lazer)" ? "lazer" : old.cat === "Empresa" ? "empresa" : "despesas";
+      bDelta[ob] += old.valor;
+    }
+    const newEntry = { ...old, valor, cat: form.cat || old.cat, data: form.data || old.data, obs: form.obs ?? old.obs, dataVenc: form.dataVenc ?? old.dataVenc, dataEmissao: form.dataEmissao ?? old.dataEmissao };
+    newEntry.status = isFuture(newEntry.data) ? "a_pagar" : "pago";
+    if (newEntry.status !== "a_pagar") {
+      const nb = newEntry.obs === "Fatura (lazer)" ? "lazer" : newEntry.cat === "Empresa" ? "empresa" : "despesas";
+      bDelta[nb] -= valor;
+    }
+    setS(p => ({ ...p, expenses: p.expenses.map(e => e.id === editId ? newEntry : e), buckets: { ...p.buckets, despesas: p.buckets.despesas + bDelta.despesas, empresa: p.buckets.empresa + bDelta.empresa, lazer: p.buckets.lazer + bDelta.lazer } }));
+    setModal(null); setForm({}); setEditId(null);
+  };
+
+  const confirmExpense = (id) => {
+    const entry = s.expenses.find(e => e.id === id);
+    if (!entry || entry.status === "pago") return;
+    const bucket = entry.obs === "Fatura (lazer)" ? "lazer" : entry.cat === "Empresa" ? "empresa" : "despesas";
+    setS(p => ({ ...p, expenses: p.expenses.map(e => e.id === id ? { ...e, status: "pago" } : e), buckets: { ...p.buckets, [bucket]: p.buckets[bucket] - entry.valor } }));
+  };
+
+  const removeExpense = (id) => {
+    const entry = s.expenses.find(e => e.id === id);
+    if (!entry) return;
+    let bDelta = { despesas: 0, empresa: 0, lazer: 0 };
+    if (entry.status !== "a_pagar") {
+      const b = entry.obs === "Fatura (lazer)" ? "lazer" : entry.cat === "Empresa" ? "empresa" : "despesas";
+      bDelta[b] = entry.valor;
+    }
+    setS(p => ({ ...p, expenses: p.expenses.filter(e => e.id !== id), buckets: { ...p.buckets, despesas: p.buckets.despesas + bDelta.despesas, empresa: p.buckets.empresa + bDelta.empresa, lazer: p.buckets.lazer + bDelta.lazer } }));
+  };
+
+  // Fatura: tudo vai para cat "Fatura", empresa fica só como nota (empresaVal)
+  const addFatura = () => {
+    const total = parseFloat(form.faturaTotal);
+    const empresaVal = parseFloat(form.faturaEmpresa) || 0;
+    const lazerVal = parseFloat(form.faturaLazer) || 0;
+    if (!total || total <= 0) return;
+    const data = form.data || todayStr();
+    const status = isFuture(data) ? "a_pagar" : "pago";
+    const entry = {
+      id: Date.now(), valor: total, cat: "Fatura", data, obs: form.obs || "Fatura do cartão",
+      status, dataVenc: form.dataVenc || null, dataEmissao: form.dataEmissao || null,
+      empresaVal, lazerVal, // só anotação
+    };
+    let bDelta = { despesas: 0, lazer: 0 };
+    if (status !== "a_pagar") {
+      bDelta.despesas = -(total - lazerVal);
+      bDelta.lazer = -lazerVal;
+    }
+    setS(p => ({ ...p, expenses: [...p.expenses, entry], buckets: { ...p.buckets, despesas: p.buckets.despesas + bDelta.despesas, lazer: p.buckets.lazer + bDelta.lazer } }));
+    setModal(null); setForm({});
+  };
+
+  const addBill = () => {
+    const valor = parseFloat(form.valor);
+    if (!form.nome || !valor) return;
+    setS(p => ({ ...p, fixedBills: [...p.fixedBills, { id: Date.now(), nome: form.nome, valor, venc: form.venc || "", pago: false, dataEmissao: form.dataEmissao || null, dataVenc: form.dataVenc || null }] }));
+    setModal(null); setForm({});
+  };
+
+  const toggleBill = (id) => setS(p => ({ ...p, fixedBills: p.fixedBills.map(b => b.id === id ? { ...b, pago: !b.pago } : b) }));
+  const removeBill = (id) => setS(p => ({ ...p, fixedBills: p.fixedBills.filter(b => b.id !== id) }));
+
+  const gastarLazer = () => {
+    const valor = parseFloat(form.valor);
+    if (!valor || valor <= 0 || valor > s.buckets.lazer) return;
+    setS(p => ({ ...p, buckets: { ...p.buckets, lazer: p.buckets.lazer - valor } }));
+    setModal(null); setForm({});
+  };
+
+  const moveLazer = () => {
+    const valor = parseFloat(form.valor);
+    if (!valor || valor <= 0 || valor > s.buckets.lazer) return;
+    const dest = form.destino || "despesas";
+    setS(p => ({ ...p, buckets: { ...p.buckets, lazer: p.buckets.lazer - valor, [dest]: p.buckets[dest] + valor } }));
+    setModal(null); setForm({});
+  };
+
+  // ─── STYLES ───────────────────────────────────────────────────────────────
+  const C = {
+    app: { fontFamily: "-apple-system, BlinkMacSystemFont, 'SF Pro Display', 'Segoe UI', sans-serif", background: "#F8F8F8", minHeight: "100vh", maxWidth: 430, margin: "0 auto", paddingBottom: 20 },
+    header: { background: "#fff", padding: "18px 20px 0", borderBottom: "1px solid #F0F0F0", position: "sticky", top: 0, zIndex: 50 },
+    headerTop: { display: "flex", justifyContent: "space-between", alignItems: "center", marginBottom: 14 },
+    logo: { fontSize: 20, fontWeight: 700, letterSpacing: "-0.5px", color: "#111" },
+    accent: { color: "#2563EB" },
+    navRow: { display: "flex", overflowX: "auto" },
+    navBtn: (a) => ({ padding: "10px 14px", fontSize: 13, fontWeight: a ? 600 : 400, color: a ? "#2563EB" : "#888", background: "none", border: "none", borderBottom: a ? "2px solid #2563EB" : "2px solid transparent", cursor: "pointer", whiteSpace: "nowrap" }),
+    page: { padding: "16px 16px 0" },
+    card: { background: "#fff", borderRadius: 16, padding: "16px 18px", marginBottom: 12, boxShadow: "0 1px 4px rgba(0,0,0,.06)" },
+    lbl: { fontSize: 11, fontWeight: 600, color: "#999", textTransform: "uppercase", letterSpacing: ".5px", marginBottom: 4 },
+    bigVal: (color) => ({ fontSize: 28, fontWeight: 700, letterSpacing: "-1px", color: color || "#111" }),
+    sub: { fontSize: 13, color: "#999", marginTop: 2 },
+    grid2: { display: "grid", gridTemplateColumns: "1fr 1fr", gap: 12 },
+    sm: { background: "#fff", borderRadius: 16, padding: "14px 16px", boxShadow: "0 1px 4px rgba(0,0,0,.06)" },
+    bar: { height: 6, background: "#F0F0F0", borderRadius: 99, overflow: "hidden", marginTop: 8 },
+    fill: (p, c) => ({ height: "100%", width: `${clamp(p, 0, 100)}%`, background: c, borderRadius: 99, transition: "width .4s" }),
+    overlay: { position: "fixed", inset: 0, background: "rgba(0,0,0,.45)", zIndex: 100, display: "flex", alignItems: "flex-end", justifyContent: "center" },
+    sheet: { background: "#fff", borderRadius: "20px 20px 0 0", width: "100%", maxWidth: 430, padding: "24px 20px 40px", maxHeight: "90vh", overflowY: "auto", boxSizing: "border-box" },
+    sheetTitle: { fontSize: 18, fontWeight: 700, marginBottom: 20, color: "#111" },
+    inp: { width: "100%", padding: "12px 14px", fontSize: 16, border: "1px solid #E8E8E8", borderRadius: 12, outline: "none", boxSizing: "border-box", marginBottom: 12, background: "#FAFAFA", fontFamily: "inherit" },
+    sel: { width: "100%", padding: "12px 14px", fontSize: 16, border: "1px solid #E8E8E8", borderRadius: 12, outline: "none", boxSizing: "border-box", marginBottom: 12, background: "#FAFAFA", appearance: "none", fontFamily: "inherit" },
+    btnP: { width: "100%", padding: "14px", background: "#2563EB", color: "#fff", border: "none", borderRadius: 12, fontSize: 16, fontWeight: 600, cursor: "pointer", fontFamily: "inherit" },
+    btnSec: (bg, color) => ({ width: "100%", padding: "13px", background: bg || "#F4F4F4", color: color || "#666", border: "none", borderRadius: 12, fontSize: 15, fontWeight: 500, cursor: "pointer", marginBottom: 10, fontFamily: "inherit" }),
+    row: { display: "flex", justifyContent: "space-between", alignItems: "center", padding: "12px 0", borderBottom: "1px solid #F4F4F4" },
+    rowLabel: { fontSize: 14, color: "#111", fontWeight: 500 },
+    rowSub: { fontSize: 12, color: "#999", marginTop: 2 },
+    rowVal: (c) => ({ fontSize: 16, fontWeight: 600, color: c || "#111" }),
+    del: { background: "none", border: "none", color: "#EF4444", cursor: "pointer", fontSize: 18, padding: "2px 6px", lineHeight: 1 },
+    edit: { background: "none", border: "none", color: "#2563EB", cursor: "pointer", fontSize: 13, padding: "2px 6px", fontFamily: "inherit" },
+    alert: (t) => ({ padding: "12px 14px", borderRadius: 12, marginBottom: 8, fontSize: 13, lineHeight: 1.4, background: t === "red" ? "#FEF2F2" : t === "yellow" ? "#FEFCE8" : t === "green" ? "#F0FDF4" : "#EFF6FF", color: t === "red" ? "#DC2626" : t === "yellow" ? "#92400E" : t === "green" ? "#15803D" : "#1D4ED8", borderLeft: `3px solid ${t === "red" ? "#EF4444" : t === "yellow" ? "#EAB308" : t === "green" ? "#22C55E" : "#3B82F6"}` }),
+    tag: (c, bg) => ({ display: "inline-block", padding: "2px 8px", borderRadius: 20, fontSize: 11, fontWeight: 600, color: c, background: bg }),
+    secTitle: { fontSize: 12, fontWeight: 600, color: "#999", textTransform: "uppercase", letterSpacing: ".5px", margin: "8px 0 12px" },
+    toggle: (a) => ({ display: "flex", alignItems: "center", justifyContent: "space-between", padding: "12px 14px", background: a ? "#EFF6FF" : "#F4F4F4", borderRadius: 12, marginBottom: 12, cursor: "pointer", border: "none", width: "100%", boxSizing: "border-box", fontFamily: "inherit" }),
+    tDot: (a) => ({ width: 44, height: 24, borderRadius: 12, background: a ? "#2563EB" : "#D1D5DB", position: "relative", transition: "background .2s", flexShrink: 0 }),
+    tThumb: (a) => ({ position: "absolute", top: 2, left: a ? 22 : 2, width: 20, height: 20, borderRadius: 10, background: "#fff", transition: "left .2s", boxShadow: "0 1px 3px rgba(0,0,0,.2)" }),
+    dateLbl: { fontSize: 12, color: "#666", marginBottom: 4, marginTop: 4 },
+    infoBox: (bg, color) => ({ background: bg, borderRadius: 12, padding: "12px 14px", marginBottom: 12, fontSize: 13, color }),
+  };
+
+  // ─── DATE PICKER HELPER ───────────────────────────────────────────────────
+  const DateField = ({ label, value, onChange }) => (
+    <div>
+      <div style={C.dateLbl}>{label}</div>
+      <input type="date" value={value || ""} onChange={e => onChange(e.target.value)} style={C.inp} />
+    </div>
+  );
+
+  // ─── MODAL ────────────────────────────────────────────────────────────────
+  const closeModal = () => { setModal(null); setForm({}); setEditId(null); };
+
+  const renderModal = () => {
+    if (!modal) return null;
+    return (
+      <div style={C.overlay} onClick={closeModal}>
+        <div style={C.sheet} onClick={e => e.stopPropagation()}>
+
+          {/* ── ADD / EDIT RECEITA ── */}
+          {(modal === "income" || modal === "edit_income") && (<>
+            <div style={C.sheetTitle}>{modal === "edit_income" ? "Editar receita" : "Registrar receita"}</div>
+            <input style={C.inp} type="number" placeholder="Valor (R$)" value={form.valor || ""} onChange={e => setForm(p => ({ ...p, valor: e.target.value }))} />
+            <select style={C.sel} value={form.cat || "Agência"} onChange={e => setForm(p => ({ ...p, cat: e.target.value }))}>
+              {INCOME_CATS.map(c => <option key={c}>{c}</option>)}
+            </select>
+            <input style={C.inp} placeholder="Obs / cliente (opcional)" value={form.obs || ""} onChange={e => setForm(p => ({ ...p, obs: e.target.value }))} />
+            <DateField label="Data" value={form.data || todayStr()} onChange={v => setForm(p => ({ ...p, data: v }))} />
+
+            {form.data && isFuture(form.data) && (
+              <div style={{ ...C.alert("blue"), margin: "0 0 12px" }}>Data futura — entra como <strong>A receber</strong>.</div>
+            )}
+
+            {form.cat === "Fotografia Freela" && (
+              <div style={C.infoBox("#FFF7ED", "#92400E")}>
+                <div style={{ fontWeight: 600, marginBottom: 8 }}>50% → investimento fotografia. Os outros 50% vão para:</div>
+                <select style={{ ...C.sel, marginBottom: 0 }} value={form.destLivre || "despesas"} onChange={e => setForm(p => ({ ...p, destLivre: e.target.value }))}>
+                  <option value="despesas">Despesas</option>
+                  <option value="emergencia">Reserva de Emergência</option>
+                  <option value="lazer">Lazer</option>
+                  <option value="dizimo">Dízimo</option>
+                </select>
+              </div>
+            )}
+
+            {form.valor && parseFloat(form.valor) > 0 && !isFuture(form.data || todayStr()) && (
+              <div style={C.infoBox("#EFF6FF", "#1D4ED8")}>
+                <div style={{ fontWeight: 600, marginBottom: 6 }}>Distribuição automática</div>
+                {form.cat === "Fotografia Freela" ? (<>
+                  <div style={{ display: "flex", justifyContent: "space-between", marginBottom: 2 }}><span>Investimento fotografia (50%)</span><span style={{ fontWeight: 600 }}>{fmt(parseFloat(form.valor) * 0.5)}</span></div>
+                  <div style={{ display: "flex", justifyContent: "space-between" }}><span>Destino livre (50%)</span><span style={{ fontWeight: 600 }}>{fmt(parseFloat(form.valor) * 0.5)}</span></div>
+                </>) : Object.entries(DIST_PADRAO).map(([k, r]) => (
+                  <div key={k} style={{ display: "flex", justifyContent: "space-between", marginBottom: 2 }}>
+                    <span>{k === "despesas" ? "Despesas 60%" : k === "dizimo" ? "Dízimo 10%" : k === "emergencia" ? "Emergência 10%" : k === "empresa" ? "Empresa 10%" : "Lazer 10%"}</span>
+                    <span style={{ fontWeight: 600 }}>{fmt(parseFloat(form.valor) * r)}</span>
+                  </div>
+                ))}
+              </div>
+            )}
+
+            {modal === "income" && (
+              <button style={C.toggle(form.recorrente)} onClick={() => setForm(p => ({ ...p, recorrente: !p.recorrente }))}>
+                <div style={{ textAlign: "left" }}>
+                  <div style={{ fontSize: 14, fontWeight: 600, color: form.recorrente ? "#2563EB" : "#111" }}>Repetir nos próximos 3 meses?</div>
+                  <div style={{ fontSize: 12, color: "#999" }}>Cria entradas como "a receber" automaticamente</div>
+                </div>
+                <div style={C.tDot(form.recorrente)}><div style={C.tThumb(form.recorrente)} /></div>
+              </button>
+            )}
+
+            <button style={C.btnP} onClick={modal === "edit_income" ? saveEditIncome : addIncome}>
+              {modal === "edit_income" ? "Salvar alterações" : "Confirmar entrada"}
+            </button>
+          </>)}
+
+          {/* ── ADD / EDIT DESPESA ── */}
+          {(modal === "expense" || modal === "edit_expense") && (<>
+            <div style={C.sheetTitle}>{modal === "edit_expense" ? "Editar despesa" : "Registrar despesa"}</div>
+            <input style={C.inp} type="number" placeholder="Valor (R$)" value={form.valor || ""} onChange={e => setForm(p => ({ ...p, valor: e.target.value }))} />
+            <select style={C.sel} value={form.cat || "Outros"} onChange={e => setForm(p => ({ ...p, cat: e.target.value }))}>
+              {EXPENSE_CATS.map(c => <option key={c}>{c}</option>)}
+            </select>
+            <input style={C.inp} placeholder="Observação (opcional)" value={form.obs || ""} onChange={e => setForm(p => ({ ...p, obs: e.target.value }))} />
+            <DateField label="Data do gasto" value={form.data || todayStr()} onChange={v => setForm(p => ({ ...p, data: v }))} />
+            {form.data && isFuture(form.data) && (
+              <div style={{ ...C.alert("blue"), margin: "0 0 12px" }}>Data futura — entra como <strong>A pagar</strong>. Só desconta quando confirmar.</div>
+            )}
+            {["Fatura", "Internet", "Luz", "Água"].includes(form.cat) && (<>
+              <DateField label="Data de emissão (opcional)" value={form.dataEmissao || ""} onChange={v => setForm(p => ({ ...p, dataEmissao: v }))} />
+              <DateField label="Data de vencimento" value={form.dataVenc || ""} onChange={v => setForm(p => ({ ...p, dataVenc: v }))} />
+            </>)}
+            <button style={C.btnP} onClick={modal === "edit_expense" ? saveEditExpense : addExpense}>
+              {modal === "edit_expense" ? "Salvar alterações" : "Registrar despesa"}
+            </button>
+          </>)}
+
+          {/* ── FATURA ── */}
+          {modal === "fatura" && (<>
+            <div style={C.sheetTitle}>Registrar fatura do cartão</div>
+            <input style={C.inp} type="number" placeholder="Valor total da fatura" value={form.faturaTotal || ""} onChange={e => setForm(p => ({ ...p, faturaTotal: e.target.value }))} />
+            <input style={C.inp} type="number" placeholder="Parte da empresa — só anotação (opcional)" value={form.faturaEmpresa || ""} onChange={e => setForm(p => ({ ...p, faturaEmpresa: e.target.value }))} />
+            <input style={C.inp} type="number" placeholder="Parte do lazer (opcional)" value={form.faturaLazer || ""} onChange={e => setForm(p => ({ ...p, faturaLazer: e.target.value }))} />
+            <input style={C.inp} placeholder="Observação (ex: Nubank abril)" value={form.obs || ""} onChange={e => setForm(p => ({ ...p, obs: e.target.value }))} />
+            <DateField label="Data de emissão" value={form.dataEmissao || ""} onChange={v => setForm(p => ({ ...p, dataEmissao: v }))} />
+            <DateField label="Data de vencimento" value={form.dataVenc || ""} onChange={v => setForm(p => ({ ...p, dataVenc: v }))} />
+            <DateField label="Data de pagamento" value={form.data || todayStr()} onChange={v => setForm(p => ({ ...p, data: v }))} />
+            {form.data && isFuture(form.data) && (
+              <div style={{ ...C.alert("blue"), margin: "0 0 12px" }}>Data futura — entra como <strong>A pagar</strong>.</div>
+            )}
+            {form.faturaTotal && (<>
+              <div style={C.infoBox("#F0FDF4", "#15803D")}>
+                <div style={{ fontWeight: 600, marginBottom: 6 }}>Resumo da fatura</div>
+                <div style={{ display: "flex", justifyContent: "space-between", marginBottom: 2 }}><span>Total</span><span style={{ fontWeight: 600 }}>{fmt(parseFloat(form.faturaTotal || 0))}</span></div>
+                {form.faturaEmpresa && <div style={{ display: "flex", justifyContent: "space-between", marginBottom: 2 }}><span>📌 Parte empresa (anotação)</span><span style={{ fontWeight: 600 }}>{fmt(parseFloat(form.faturaEmpresa || 0))}</span></div>}
+                {form.faturaLazer && <div style={{ display: "flex", justifyContent: "space-between" }}><span>Parte lazer</span><span style={{ fontWeight: 600 }}>{fmt(parseFloat(form.faturaLazer || 0))}</span></div>}
+              </div>
+              <div style={{ ...C.alert("blue"), fontSize: 12 }}>
+                A fatura toda entra como uma linha só em despesas. A parte da empresa fica anotada mas não vai para um bucket separado — é só uma referência.
+              </div>
+            </>)}
+            <button style={C.btnP} onClick={addFatura}>Registrar fatura</button>
+          </>)}
+
+          {/* ── CONTA FIXA ── */}
+          {modal === "bill" && (<>
+            <div style={C.sheetTitle}>Nova conta fixa</div>
+            <input style={C.inp} placeholder="Nome (ex: Netflix, Enel)" value={form.nome || ""} onChange={e => setForm(p => ({ ...p, nome: e.target.value }))} />
+            <input style={C.inp} type="number" placeholder="Valor médio (R$)" value={form.valor || ""} onChange={e => setForm(p => ({ ...p, valor: e.target.value }))} />
+            <input style={C.inp} placeholder="Vencimento (ex: todo dia 10)" value={form.venc || ""} onChange={e => setForm(p => ({ ...p, venc: e.target.value }))} />
+            <DateField label="Data de emissão (opcional)" value={form.dataEmissao || ""} onChange={v => setForm(p => ({ ...p, dataEmissao: v }))} />
+            <DateField label="Data de vencimento (para alerta)" value={form.dataVenc || ""} onChange={v => setForm(p => ({ ...p, dataVenc: v }))} />
+            <button style={C.btnP} onClick={addBill}>Adicionar conta</button>
+          </>)}
+
+          {/* ── MOVER LAZER ── */}
+          {modal === "gastar_lazer" && (<>
+            <div style={C.sheetTitle}>Gastar do lazer</div>
+            <div style={{ ...C.alert("blue"), marginBottom: 12 }}>Disponível em lazer: <strong>{fmt(s.buckets.lazer)}</strong></div>
+            <div style={C.dateLbl}>Quanto gastou?</div>
+            <input style={C.inp} type="number" placeholder="Valor (R$)" value={form.valor || ""} onChange={e => setForm(p => ({ ...p, valor: e.target.value }))} />
+            {form.valor && parseFloat(form.valor) > s.buckets.lazer && (
+              <div style={{ ...C.alert("red"), marginBottom: 12 }}>Valor maior que o disponível.</div>
+            )}
+            <button style={C.btnP} onClick={gastarLazer}>Confirmar gasto</button>
+          </>)}
+
+          {modal === "move_lazer" && (<>
+            <div style={C.sheetTitle}>Mover do lazer</div>
+            <div style={{ ...C.alert("blue"), marginBottom: 12 }}>Disponível em lazer: <strong>{fmt(s.buckets.lazer)}</strong></div>
+            <input style={C.inp} type="number" placeholder="Valor (R$)" value={form.valor || ""} onChange={e => setForm(p => ({ ...p, valor: e.target.value }))} />
+            {form.valor && parseFloat(form.valor) > s.buckets.lazer && (
+              <div style={{ ...C.alert("red"), marginBottom: 12 }}>Valor maior que o disponível.</div>
+            )}
+            <div style={C.dateLbl}>Para onde?</div>
+            <select style={C.sel} value={form.destino || "despesas"} onChange={e => setForm(p => ({ ...p, destino: e.target.value }))}>
+              <option value="despesas">Despesas (cobrir fatura / contas)</option>
+              <option value="emergencia">Reserva de Emergência</option>
+              <option value="empresa">Reserva da Empresa</option>
+            </select>
+            <button style={C.btnP} onClick={moveLazer}>Confirmar transferência</button>
+          </>)}
+
+        </div>
+      </div>
+    );
+  };
+
+  // ─── DASHBOARD ────────────────────────────────────────────────────────────
+  const renderDashboard = () => (
+    <div style={C.page}>
+      {alerts.map((a, i) => <div key={i} style={C.alert(a.type)}>{a.msg}</div>)}
+
+      {/* Patrimônio */}
+      <div style={C.card}>
+        <div style={C.lbl}>Patrimônio Familiar</div>
+        <div style={C.bigVal(totalIncome - totalExpenses < 0 ? "#EF4444" : "#111")}>{fmt(totalIncome - totalExpenses)}</div>
+        <div style={C.sub}>{fmt(totalIncome)} recebidos · {fmt(totalExpenses)} gastos</div>
+      </div>
+
+      {/* Despesas + Lazer */}
+      <div style={C.grid2}>
+        <div style={C.sm}>
+          <div style={{ fontSize: 10, fontWeight: 600, color: "#999", textTransform: "uppercase", letterSpacing: ".5px", marginBottom: 4 }}>Para despesas</div>
+          <div style={{ fontSize: 20, fontWeight: 700, color: s.buckets.despesas < 0 ? "#EF4444" : "#111", letterSpacing: "-0.5px" }}>{fmt(s.buckets.despesas)}</div>
+          <div style={C.bar}><div style={C.fill(totalExpenses > 0 ? (s.buckets.despesas / (totalIncome * 0.6)) * 100 : 0, "#22C55E")} /></div>
+        </div>
+        <div style={C.sm}>
+          <div style={{ fontSize: 10, fontWeight: 600, color: "#999", textTransform: "uppercase", letterSpacing: ".5px", marginBottom: 4 }}>Lazer</div>
+          <div style={{ fontSize: 20, fontWeight: 700, color: "#2563EB", letterSpacing: "-0.5px" }}>{fmt(s.buckets.lazer)}</div>
+          <div style={{ display: "flex", gap: 6, marginTop: 6 }}>
+            <button style={{ flex: 1, background: "#FEF2F2", border: "none", borderRadius: 8, padding: "5px 6px", fontSize: 11, fontWeight: 600, color: "#EF4444", cursor: "pointer" }} onClick={() => { setForm({}); setModal("gastar_lazer"); }}>− Gastar</button>
+            <button style={{ flex: 1, background: "#EFF6FF", border: "none", borderRadius: 8, padding: "5px 6px", fontSize: 11, fontWeight: 600, color: "#2563EB", cursor: "pointer" }} onClick={() => { setForm({}); setModal("move_lazer"); }}>Mover →</button>
+          </div>
+        </div>
+      </div>
+
+      {/* Fatura */}
+      {totalFatura > 0 && (
+        <div style={C.card}>
+          <div style={C.lbl}>Fatura atual</div>
+          <div style={{ display: "flex", justifyContent: "space-between", alignItems: "flex-end" }}>
+            <div style={C.bigVal()}>{fmt(totalFatura)}</div>
+            <div style={{ fontSize: 22, fontWeight: 700, color: faturaPct >= 80 ? "#22C55E" : "#EAB308" }}>{faturaPct}%</div>
+          </div>
+          <div style={C.bar}><div style={C.fill(faturaPct, faturaPct >= 80 ? "#22C55E" : "#EAB308")} /></div>
+          <div style={C.sub}>coberta com o dinheiro recebido</div>
+          {faturaEmpresaNota > 0 && <div style={{ fontSize: 12, color: "#999", marginTop: 4 }}>📌 Empresa: {fmt(faturaEmpresaNota)} (anotação)</div>}
+        </div>
+      )}
+
+      {/* Reservas */}
+      <div style={C.card}>
+        <div style={C.lbl}>Reservas</div>
+        <div style={{ display: "flex", justifyContent: "space-between", marginBottom: 8 }}>
+          <div><div style={{ fontSize: 12, color: "#999" }}>Emergência</div><div style={{ fontSize: 18, fontWeight: 700 }}>{fmt(emAcum)}</div></div>
+          <div style={{ textAlign: "right" }}><div style={{ fontSize: 12, color: "#999" }}>Empresa / Foto</div><div style={{ fontSize: 18, fontWeight: 700 }}>{fmt(empAcum)}</div></div>
+        </div>
+        <div style={{ fontSize: 12, color: "#999" }}>Dízimo acumulado: {fmt(s.buckets.dizimo)}</div>
+      </div>
+
+      {/* Saúde */}
+      <div style={{ ...C.card, background: health.bg }}>
+        <div style={{ ...C.lbl, color: health.text }}>Saúde Financeira</div>
+        <div style={{ display: "flex", alignItems: "center", gap: 10 }}>
+          <div style={{ width: 12, height: 12, borderRadius: 6, background: health.dot }} />
+          <div style={{ fontSize: 22, fontWeight: 700, color: health.text }}>{health.label}</div>
+        </div>
+        <div style={{ fontSize: 13, color: health.text, marginTop: 4, opacity: .7 }}>Score: {healthScore}/100</div>
+      </div>
+
+      {/* Quick actions */}
+      <div style={C.secTitle}>Ações rápidas</div>
+      <div style={{ display: "flex", gap: 8, marginBottom: 20 }}>
+        {[["+ Receita", "#22C55E", "income"], ["+ Despesa", "#EF4444", "expense"], ["+ Fatura", "#2563EB", "fatura"]].map(([l, c, m]) => (
+          <button key={m} style={{ flex: 1, padding: "12px 4px", background: "#fff", border: "none", borderRadius: 12, fontSize: 12, fontWeight: 600, color: c, cursor: "pointer", boxShadow: "0 1px 3px rgba(0,0,0,.06)" }} onClick={() => { setForm({}); setModal(m); }}>{l}</button>
+        ))}
+      </div>
+    </div>
+  );
+
+  // ─── RECEITAS ─────────────────────────────────────────────────────────────
+  const renderReceitas = () => {
+    const aReceber = s.incomes.filter(i => i.status === "a_receber");
+    const recebidas = s.incomes.filter(i => i.status === "recebido");
+    return (
+      <div style={C.page}>
+        <div style={{ ...C.card, background: "#F0FDF4" }}>
+          <div style={C.lbl}>Recebido</div>
+          <div style={C.bigVal("#15803D")}>{fmt(totalIncome)}</div>
+          {aReceber.length > 0 && <div style={{ fontSize: 13, color: "#15803D", marginTop: 4 }}>+ {fmt(aReceber.reduce((a, b) => a + b.valor, 0))} a receber</div>}
+        </div>
+        <button style={{ ...C.btnP, marginBottom: 16 }} onClick={() => { setForm({}); setModal("income"); }}>+ Registrar receita</button>
+
+        {aReceber.length > 0 && (<>
+          <div style={C.secTitle}>A receber (futuro)</div>
+          <div style={C.card}>
+            {aReceber.map(inc => (
+              <div key={inc.id} style={C.row}>
+                <div>
+                  <div style={C.rowLabel}>{inc.cat}{inc.obs ? ` · ${inc.obs}` : ""}</div>
+                  <div style={C.rowSub}>📅 {fmtDate(inc.data)}</div>
+                </div>
+                <div style={{ display: "flex", alignItems: "center", gap: 6 }}>
+                  <span style={C.tag("#CA8A04", "#FEFCE8")}>A receber</span>
+                  <div style={C.rowVal("#CA8A04")}>{fmt(inc.valor)}</div>
+                  <button style={C.edit} onClick={() => { setForm({ valor: String(inc.valor), cat: inc.cat, data: inc.data, obs: inc.obs, destLivre: inc.destLivre }); setEditId(inc.id); setModal("edit_income"); }}>✎</button>
+                  <button style={C.del} onClick={() => removeIncome(inc.id)}>×</button>
+                </div>
+              </div>
+            ))}
+          </div>
+        </>)}
+
+        <div style={C.secTitle}>Recebidas</div>
+        <div style={C.card}>
+          {recebidas.length === 0 && <div style={{ color: "#999", fontSize: 14, textAlign: "center", padding: "20px 0" }}>Nenhuma receita registrada</div>}
+          {[...recebidas].reverse().map(inc => (
+            <div key={inc.id} style={C.row}>
+              <div>
+                <div style={C.rowLabel}>{inc.cat}{inc.obs ? ` · ${inc.obs}` : ""}</div>
+                <div style={C.rowSub}>{fmtDate(inc.data)}</div>
+              </div>
+              <div style={{ display: "flex", alignItems: "center", gap: 6 }}>
+                <div style={C.rowVal("#22C55E")}>+{fmt(inc.valor)}</div>
+                <button style={C.edit} onClick={() => { setForm({ valor: String(inc.valor), cat: inc.cat, data: inc.data, obs: inc.obs, destLivre: inc.destLivre }); setEditId(inc.id); setModal("edit_income"); }}>✎</button>
+                <button style={C.del} onClick={() => removeIncome(inc.id)}>×</button>
+              </div>
+            </div>
+          ))}
+        </div>
+      </div>
+    );
+  };
+
+  // ─── DESPESAS ─────────────────────────────────────────────────────────────
+  const renderDespesas = () => {
+    const aPagar = s.expenses.filter(e => e.status === "a_pagar");
+    const devePagar = s.expenses.filter(e => e.status === "deve_pagar");
+    const pagas = s.expenses.filter(e => e.status === "pago");
+    const today = todayStr();
+
+    // Por categoria (só confirmadas)
+    const byCat = {};
+    EXPENSE_CATS.forEach(c => {
+      const total = s.expenses.filter(e => e.cat === c && e.status !== "a_pagar").reduce((a, b) => a + b.valor, 0);
+      if (total > 0) byCat[c] = total;
+    });
+
+    return (
+      <div style={C.page}>
+        <div style={{ ...C.card, background: "#FEF2F2" }}>
+          <div style={C.lbl}>Total de despesas</div>
+          <div style={C.bigVal("#DC2626")}>{fmt(totalExpenses)}</div>
+          {aPagar.length > 0 && <div style={{ fontSize: 13, color: "#DC2626", marginTop: 4 }}>+ {fmt(aPagar.reduce((a, b) => a + b.valor, 0))} agendado</div>}
+        </div>
+        <div style={{ display: "flex", gap: 8, marginBottom: 16 }}>
+          <button style={{ flex: 1, ...C.btnP }} onClick={() => { setForm({}); setModal("expense"); }}>+ Despesa</button>
+          <button style={{ flex: 1, ...C.btnP, background: "#111" }} onClick={() => { setForm({}); setModal("fatura"); }}>+ Fatura</button>
+        </div>
+
+        {/* Deve pagar */}
+        {devePagar.length > 0 && (<>
+          <div style={C.secTitle}>⚠️ Vencidas — confirmar pagamento</div>
+          <div style={C.card}>
+            {devePagar.map(exp => {
+              const diasAtraso = exp.dataVenc ? Math.round((new Date(today + "T12:00:00") - new Date(exp.dataVenc + "T12:00:00")) / 86400000) : null;
+              return (
+                <div key={exp.id} style={{ ...C.row, background: "#FEF2F2", borderRadius: 8, padding: "10px 6px" }}>
+                  <div>
+                    <div style={C.rowLabel}>{exp.cat}{exp.obs ? ` · ${exp.obs}` : ""}</div>
+                    <div style={C.rowSub}>
+                      Venceu: {fmtDate(exp.data)}
+                      {diasAtraso > 0 ? ` · ${diasAtraso} dia(s) em atraso` : ""}
+                      {exp.empresaVal ? ` · 📌 empresa: ${fmt(exp.empresaVal)}` : ""}
+                    </div>
+                  </div>
+                  <div style={{ display: "flex", alignItems: "center", gap: 6 }}>
+                    <div style={C.rowVal("#EF4444")}>{fmt(exp.valor)}</div>
+                    <button style={{ padding: "4px 8px", borderRadius: 20, border: "none", cursor: "pointer", fontSize: 11, fontWeight: 600, background: "#F0FDF4", color: "#22C55E" }} onClick={() => confirmExpense(exp.id)}>Pagar</button>
+                    <button style={C.del} onClick={() => removeExpense(exp.id)}>×</button>
+                  </div>
+                </div>
+              );
+            })}
+          </div>
+        </>)}
+
+        {/* A pagar futuro */}
+        {aPagar.length > 0 && (<>
+          <div style={C.secTitle}>Agendadas (futuro)</div>
+          <div style={C.card}>
+            {aPagar.map(exp => (
+              <div key={exp.id} style={C.row}>
+                <div>
+                  <div style={C.rowLabel}>{exp.cat}{exp.obs ? ` · ${exp.obs}` : ""}</div>
+                  <div style={C.rowSub}>📅 {fmtDate(exp.data)}{exp.dataVenc ? ` · vence ${fmtDate(exp.dataVenc)}` : ""}</div>
+                  {exp.empresaVal > 0 && <div style={C.rowSub}>📌 empresa: {fmt(exp.empresaVal)}</div>}
+                </div>
+                <div style={{ display: "flex", alignItems: "center", gap: 6 }}>
+                  <span style={C.tag("#CA8A04", "#FEFCE8")}>A pagar</span>
+                  <div style={C.rowVal("#CA8A04")}>{fmt(exp.valor)}</div>
+                  <button style={C.edit} onClick={() => { setForm({ valor: String(exp.valor), cat: exp.cat, data: exp.data, obs: exp.obs, dataVenc: exp.dataVenc, dataEmissao: exp.dataEmissao }); setEditId(exp.id); setModal("edit_expense"); }}>✎</button>
+                  <button style={C.del} onClick={() => removeExpense(exp.id)}>×</button>
+                </div>
+              </div>
+            ))}
+          </div>
+        </>)}
+
+        {/* Por categoria */}
+        {Object.keys(byCat).length > 0 && (<>
+          <div style={C.secTitle}>Por categoria</div>
+          <div style={C.card}>
+            {Object.entries(byCat).map(([cat, total]) => (
+              <div key={cat} style={C.row}>
+                <div style={C.rowLabel}>{cat}</div>
+                <div style={C.rowVal("#EF4444")}>{fmt(total)}</div>
+              </div>
+            ))}
+          </div>
+        </>)}
+
+        {/* Lançamentos */}
+        <div style={C.secTitle}>Lançamentos confirmados</div>
+        <div style={C.card}>
+          {pagas.length === 0 && <div style={{ color: "#999", fontSize: 14, textAlign: "center", padding: "20px 0" }}>Nenhuma despesa confirmada</div>}
+          {[...pagas].reverse().map(exp => {
+            const vdiff = exp.dataVenc ? diffDays(exp.dataVenc) : null;
+            const vencida = vdiff !== null && vdiff < 0;
+            const venceHoje = vdiff !== null && vdiff === 0;
+            const vencendoLogo = vdiff !== null && vdiff > 0 && vdiff <= 3;
+            return (
+            <div key={exp.id} style={{ ...C.row, background: vencida || venceHoje ? "#FEF2F2" : vencendoLogo ? "#FEFCE8" : "transparent", borderRadius: 8, padding: "10px 2px" }}>
+              <div>
+                <div style={C.rowLabel}>{exp.cat}{exp.obs ? ` · ${exp.obs}` : ""} {vencida ? "🔴" : venceHoje ? "🔴" : vencendoLogo ? "⚠️" : ""}</div>
+                <div style={C.rowSub}>
+                  {fmtDate(exp.data)}
+                  {exp.dataVenc ? (vencida ? ` · venceu em ${fmtDate(exp.dataVenc)} (${Math.abs(vdiff)}d atrás)` : venceHoje ? ` · vence hoje!` : ` · vence ${fmtDate(exp.dataVenc)}`) : ""}
+                </div>
+                {exp.empresaVal > 0 && <div style={C.rowSub}>📌 empresa: {fmt(exp.empresaVal)}</div>}
+              </div>
+              <div style={{ display: "flex", alignItems: "center", gap: 6 }}>
+                <div style={C.rowVal("#EF4444")}>{fmt(exp.valor)}</div>
+                <button style={C.edit} onClick={() => { setForm({ valor: String(exp.valor), cat: exp.cat, data: exp.data, obs: exp.obs, dataVenc: exp.dataVenc, dataEmissao: exp.dataEmissao }); setEditId(exp.id); setModal("edit_expense"); }}>✎</button>
+                <button style={C.del} onClick={() => removeExpense(exp.id)}>×</button>
+              </div>
+            </div>
+            );
+          })}
+        </div>
+      </div>
+    );
+  };
+
+  // ─── RESERVAS ─────────────────────────────────────────────────────────────
+  const renderReservas = () => (
+    <div style={C.page}>
+      <div style={C.card}>
+        <div style={C.lbl}>Distribuição do mês</div>
+        {[["Despesas (60%)", s.buckets.despesas, "#2563EB"], ["Dízimo (10%)", s.buckets.dizimo, "#8B5CF6"], ["Emergência (10%)", s.buckets.emergencia, "#22C55E"], ["Empresa / Foto (10%+)", s.buckets.empresa, "#F59E0B"], ["Lazer (10%)", s.buckets.lazer, "#EC4899"]].map(([lbl, val, color]) => (
+          <div key={lbl} style={C.row}>
+            <div style={{ display: "flex", alignItems: "center", gap: 8 }}>
+              <div style={{ width: 8, height: 8, borderRadius: 4, background: color }} />
+              <div style={C.rowLabel}>{lbl}</div>
+            </div>
+            <div style={{ fontSize: 16, fontWeight: 600, color: val < 0 ? "#EF4444" : "#111" }}>{fmt(val)}</div>
+          </div>
+        ))}
+      </div>
+
+      <div style={C.card}>
+        <div style={C.lbl}>Reserva de Emergência</div>
+        <div style={C.bigVal()}>{fmt(emAcum)}</div>
+        <div style={C.sub}>Meta: {fmt(emMeta)}</div>
+        <div style={C.bar}><div style={C.fill(emMeta > 0 ? (emAcum / emMeta) * 100 : 0, "#22C55E")} /></div>
+        <div style={{ fontSize: 12, color: "#999", marginTop: 6 }}>{clamp(Math.round((emAcum / emMeta) * 100), 0, 100)}% da meta</div>
+      </div>
+
+      <div style={{ ...C.card, borderLeft: s.buckets.empresa < 0 ? "3px solid #EF4444" : "none" }}>
+        <div style={C.lbl}>Reserva Empresa / Fotografia</div>
+        <div style={C.bigVal(empAcum < 0 ? "#EF4444" : "#111")}>{fmt(empAcum)}</div>
+        <div style={C.sub}>Meta: {fmt(s.empresaMeta)}</div>
+        <div style={C.bar}><div style={C.fill(s.empresaMeta > 0 ? (empAcum / s.empresaMeta) * 100 : 0, "#F59E0B")} /></div>
+        {s.buckets.empresa < 0 && <div style={{ ...C.alert("red"), marginTop: 10 }}>⚠️ Empresa consumiu mais do que o previsto</div>}
+      </div>
+
+      <div style={C.card}>
+        <div style={C.lbl}>Lazer</div>
+        <div style={{ display: "flex", justifyContent: "space-between", alignItems: "center" }}>
+          <div style={C.bigVal("#EC4899")}>{fmt(s.buckets.lazer)}</div>
+          <div style={{ display: "flex", gap: 8 }}>
+            <button style={{ padding: "8px 14px", background: "#FEF2F2", border: "none", borderRadius: 10, fontSize: 13, fontWeight: 600, color: "#EF4444", cursor: "pointer" }} onClick={() => { setForm({}); setModal("gastar_lazer"); }}>− Gastar</button>
+            <button style={{ padding: "8px 14px", background: "#FDF2F8", border: "none", borderRadius: 10, fontSize: 13, fontWeight: 600, color: "#DB2777", cursor: "pointer" }} onClick={() => { setForm({}); setModal("move_lazer"); }}>Mover →</button>
+          </div>
+        </div>
+        <div style={C.sub}>Clique em "Mover" para redirecionar para despesas ou reservas</div>
+      </div>
+    </div>
+  );
+
+  // ─── CONTAS ───────────────────────────────────────────────────────────────
+  const renderContas = () => {
+    return (
+      <div style={C.page}>
+        <button style={{ ...C.btnP, marginBottom: 16 }} onClick={() => { setForm({}); setModal("bill"); }}>+ Nova conta fixa</button>
+        <div style={C.card}>
+          {s.fixedBills.length === 0 && <div style={{ color: "#999", fontSize: 14, textAlign: "center", padding: "20px 0" }}>Nenhuma conta fixa</div>}
+          {s.fixedBills.map(b => {
+            const diff = b.dataVenc ? diffDays(b.dataVenc) : null;
+            const vencida = diff !== null && diff < 0 && !b.pago;
+            const vencendoHoje = diff !== null && diff === 0 && !b.pago;
+            const vencendo = diff !== null && diff > 0 && diff <= 3 && !b.pago;
+            return (
+              <div key={b.id} style={{ ...C.row, background: vencida || vencendoHoje ? "#FEF2F2" : vencendo ? "#FEFCE8" : "transparent", borderRadius: 8, padding: "10px 6px" }}>
+                <div style={{ flex: 1 }}>
+                  <div style={C.rowLabel}>{b.nome} {vencida ? "🔴" : vencendoHoje ? "🔴" : vencendo ? "⚠️" : ""}</div>
+                  <div style={C.rowSub}>
+                    {b.venc && `Venc: ${b.venc}`}
+                    {b.dataEmissao && ` · Emitida: ${fmtDate(b.dataEmissao)}`}
+                    {b.dataVenc && ` · Vence: ${fmtDate(b.dataVenc)}`}
+                    {vencida && ` · ${Math.abs(diff)} dia(s) em atraso`}
+                    {vencendoHoje && ` · vence hoje!`}
+                  </div>
+                </div>
+                <div style={{ display: "flex", alignItems: "center", gap: 8 }}>
+                  <div style={C.rowVal(b.pago ? "#22C55E" : vencida || vencendoHoje ? "#EF4444" : "#111")}>{fmt(b.valor)}</div>
+                  <button onClick={() => toggleBill(b.id)} style={{ padding: "4px 10px", borderRadius: 20, border: "none", cursor: "pointer", fontSize: 12, fontWeight: 600, background: b.pago ? "#F0FDF4" : "#FEF2F2", color: b.pago ? "#22C55E" : "#EF4444" }}>
+                    {b.pago ? "Pago" : "Pendente"}
+                  </button>
+                  <button style={C.del} onClick={() => removeBill(b.id)}>×</button>
+                </div>
+              </div>
+            );
+          })}
+        </div>
+        <div style={C.card}>
+          <div style={C.secTitle}>Resumo</div>
+          {[["Total", s.fixedBills.reduce((a, b) => a + b.valor, 0), null], ["Pagas", s.fixedBills.filter(b => b.pago).reduce((a, b) => a + b.valor, 0), "#22C55E"], ["Pendentes", s.fixedBills.filter(b => !b.pago).reduce((a, b) => a + b.valor, 0), "#EF4444"]].map(([lbl, val, c]) => (
+            <div key={lbl} style={C.row}>
+              <div style={C.rowLabel}>{lbl}</div>
+              <div style={C.rowVal(c)}>{fmt(val)}</div>
+            </div>
+          ))}
+        </div>
+      </div>
+    );
+  };
+
+  const renderContent = () => {
+    if (tab === "Dashboard") return renderDashboard();
+    if (tab === "Receitas") return renderReceitas();
+    if (tab === "Despesas") return renderDespesas();
+    if (tab === "Reservas") return renderReservas();
+    return renderContas();
+  };
+
+  return (
+    <div style={C.app}>
+      <div style={C.header}>
+        <div style={C.headerTop}>
+          <div style={C.logo}>Fin<span style={C.accent}>Flow</span></div>
+          <div style={{ fontSize: 12, color: "#999" }}>{new Date().toLocaleDateString("pt-BR", { month: "long", year: "numeric" })}</div>
+        </div>
+        <div style={C.navRow}>
+          {TABS.map(t => <button key={t} style={C.navBtn(tab === t)} onClick={() => setTab(t)}>{t}</button>)}
+        </div>
+      </div>
+      <div style={{ paddingTop: 8 }}>{renderContent()}</div>
+      {renderModal()}
+    </div>
+  );
+}
+
+
+    const root = ReactDOM.createRoot(document.getElementById("root"));
+    root.render(<FinFlow />);
+  </script>
+</body>
+</html>
